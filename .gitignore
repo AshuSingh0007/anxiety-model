@@ -1,0 +1,105 @@
+############################################
+# OS / Editor junk
+############################################
+.DS_Store
+Thumbs.db
+*.log
+*.tmp
+*.swp
+*.bak
+.vscode/
+.idea/
+
+############################################
+# Python / ML
+############################################
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.ipynb_checkpoints/
+
+# Virtual environments
+venv/
+env/
+.venv/
+conda-env/
+
+# Python packaging
+*.egg-info/
+dist/
+build/
+
+############################################
+# ML experiment noise (ignore, not models)
+############################################
+runs/
+wandb/
+mlruns/
+tensorboard/
+logs/
+
+############################################
+# KEEP trained models (IMPORTANT)
+############################################
+# Allowed model formats (DO NOT IGNORE)
+!*.h5
+!*.keras
+!*.pt
+!*.pth
+!*.pkl
+!*.joblib
+!*.onnx
+
+############################################
+# Ignore large raw datasets (recommended)
+############################################
+data/raw/
+data/external/
+*.csv
+*.tsv
+*.parquet
+
+# Allow small processed data if needed
+!data/processed/
+!data/processed/**
+
+############################################
+# Android
+############################################
+# Build outputs
+**/build/
+**/release/
+**/debug/
+
+# APK / AAB (NEVER COMMIT)
+*.apk
+*.aab
+
+# Gradle
+.gradle/
+local.properties
+
+############################################
+# Firebase / Secrets
+############################################
+google-services.json
+*.keystore
+*.jks
+*.pem
+.env
+
+############################################
+# Node (if used)
+############################################
+node_modules/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+
+############################################
+# Temporary / Downloads
+############################################
+tmp/
+temp/
+downloads/
