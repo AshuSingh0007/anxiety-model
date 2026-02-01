@@ -1,1 +1,1 @@
-run gummp.py
+run gummy.py
