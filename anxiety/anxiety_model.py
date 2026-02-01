@@ -119,6 +119,7 @@ def build_tflite_safe_hybrid_model(seq_shape, stats_shape):
     z = layers.Dense(32, activation='relu')(concatenated)
     z = layers.Dropout(0.3)(z)
     output = layers.Dense(1, name="output")(z)
+    
     model = Model(inputs=[sequence_input, stats_input], outputs=output)
     return model
 
