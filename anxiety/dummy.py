@@ -1,953 +1,1026 @@
 import os
 import numpy as np
 import pandas as pd
+from pathlib import Path
 from sklearn.preprocessing import StandardScaler
-from sklearn.model_selection import StratifiedShuffleSplit
-from sklearn.utils.class_weight import compute_class_weight
-from sklearn.metrics import classification_report, confusion_matrix
-import pickle
+from sklearn.model_selection import train_test_split
+from sklearn.metrics import classification_report, confusion_matrix, accuracy_score, f1_score
 from collections import Counter
-import tensorflow as tf
-from tensorflow.keras import layers, Model, callbacks
-import warnings
+import xgboost as xgb
 import matplotlib.pyplot as plt
+import seaborn as sns
 from datetime import datetime
-import io
-from imblearn.over_sampling import SMOTE, ADASYN, BorderlineSMOTE, SVMSMOTE
-from scipy import interpolate
+import warnings
 warnings.filterwarnings('ignore')
 
-# Configuration
-MAIN_FOLDER = os.getcwd()
-AU_DATA_FOLDER = r"Z:\face_landmark_server\data\filtered_Anxiety_csvs"
-TRAINING_LABELS_FILE =r"Z:\face_landmark_server\data\filtered_Anxiety_csvs\training_labels.csv"
+# Deep Learning imports
+import torch
+import torch.nn as nn
+import torch.optim as optim
+from torch.utils.data import Dataset, DataLoader
 
-timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-NEW_MODEL_FOLDER = os.path.join(MAIN_FOLDER, f"anxiety_model_bilstm_advanced_{timestamp}")
-MODELS_FOLDER = os.path.join(NEW_MODEL_FOLDER, "models")
-RESULTS_FOLDER = os.path.join(NEW_MODEL_FOLDER, "results")
-GRAPHS_FOLDER = os.path.join(NEW_MODEL_FOLDER, "graphs")
+# ============================================
+# CONFIGURATION
+# ============================================
+MAIN_FOLDER = Path(os.getcwd())
+AU_DATA_FOLDER = MAIN_FOLDER / "AU_10fps_results"
+GROUND_TRUTH_FILE = MAIN_FOLDER / "ground_truth_labels.csv"
 
-# Create folders
-os.makedirs(MODELS_FOLDER, exist_ok=True)
-os.makedirs(RESULTS_FOLDER, exist_ok=True)
-os.makedirs(GRAPHS_FOLDER, exist_ok=True)
+ANXIETY_AUS = [
+    'AU01_r', 'AU02_r', 'AU04_r', 'AU05_r', 'AU06_r', 'AU07_r',
+    'AU09_r', 'AU10_r', 'AU12_r', 'AU14_r', 'AU15_r', 'AU17_r',
+    'AU20_r', 'AU23_r', 'AU25_r', 'AU26_r', 'AU28_r', 'AU45_r'
+]
 
-# 8 most important AUs for anxiety detection
-IMPORTANT_8_AUS = ['AU01_r', 'AU02_r', 'AU04_r', 'AU06_r', 'AU07_r', 'AU12_r', 'AU15_r', 'AU25_r']
+CHUNK_LENGTH = 45
+STRIDE = 25
+MIN_FRAMES = 30
+CONFIDENCE_THRESHOLD = 0.3
+TEST_SIZE = 0.2
+RANDOM_STATE = 42
+EPOCHS = 30
+BATCH_SIZE = 32
+HIDDEN_SIZE = 128
+NUM_LAYERS = 2
+LEARNING_RATE = 0.001
+NUM_HEADS = 4  # For multi-head attention
 
-def load_training_data():
-    """Load and process training data with enhanced handling"""
+# ============================================
+# LOAD GROUND TRUTH
+# ============================================
+def load_ground_truth():
+    """Load ground truth labels"""
+    print("=" * 60)
+    print("📊 Loading Ground Truth Labels")
+    print("=" * 60)
     
-    print("🔄 Loading training labels...")
+    if not GROUND_TRUTH_FILE.exists():
+        print(f"❌ File not found: {GROUND_TRUTH_FILE}")
+        return None, None
     
-    if not os.path.exists(TRAINING_LABELS_FILE):
-        print(f"❌ Training labels file not found: {TRAINING_LABELS_FILE}")
-        return None, None, None
+    gt_df = pd.read_csv(GROUND_TRUTH_FILE)
+    print(f"✅ Loaded {len(gt_df)} rows")
     
-    labels_df = pd.read_csv(TRAINING_LABELS_FILE)
-    labels_dict = dict(zip(labels_df['subject_id'], labels_df['anxiety_level']))
+    # Find columns
+    subject_col = None
+    for col in gt_df.columns:
+        if 'subject' in col.lower():
+            subject_col = col
+            break
     
-    print(f"✅ Loaded labels for {len(labels_dict)} subjects")
-    print(f"📊 Label distribution: {Counter(labels_dict.values())}")
+    anxiety_col = None
+    for col in gt_df.columns:
+        if 'anxiety' in col.lower() or 'level' in col.lower():
+            anxiety_col = col
+            break
     
-    all_subjects_data = {}
+    if subject_col is None or anxiety_col is None:
+        print(f"❌ Required columns not found")
+        return None, None
     
-    for subject_id in labels_dict.keys():
-        csv_file = os.path.join(AU_DATA_FOLDER, f"{subject_id}_10fps.csv")
-        if os.path.exists(csv_file):
-            try:
-                df = pd.read_csv(csv_file)
-                df_filtered = df[df['confidence'] >= 0.3].copy()
-                
-                if len(df_filtered) >= 50:
-                    available_aus = [au for au in IMPORTANT_8_AUS if au in df_filtered.columns]
-                    
-                    if 'AU25_r' not in df_filtered.columns:
-                        if 'AU26_r' in df_filtered.columns:
-                            df_filtered.loc[:, 'AU25_r'] = df_filtered['AU26_r']
-                        else:
-                            df_filtered.loc[:, 'AU25_r'] = 0.0
-                        if 'AU25_r' not in available_aus:
-                            available_aus.append('AU25_r')
-                    
-                    for au in IMPORTANT_8_AUS:
-                        if au not in df_filtered.columns:
-                            df_filtered.loc[:, au] = 0.0
-                    
-                    final_aus = [au for au in IMPORTANT_8_AUS if au in df_filtered.columns]
-                    
-                    if len(final_aus) >= 6:
-                        all_subjects_data[subject_id] = df_filtered[final_aus + ['confidence']].copy()
-                        print(f"   ✅ {subject_id}: {len(df_filtered)} frames, {len(final_aus)} AUs")
-                    
-            except Exception as e:
-                print(f"   ❌ {subject_id}: Error - {e}")
+    # Create mapping
+    gt_df[subject_col] = gt_df[subject_col].astype(str).str.replace('.csv', '', regex=False)
     
-    if not all_subjects_data:
-        return None, None, None
+    # Map anxiety to numeric
+    anxiety_mapping = {'mild': 0, 'moderate': 1, 'severe': 2}
     
-    au_counts = Counter()
-    for subject_data in all_subjects_data.values():
-        aus = [col for col in subject_data.columns if col.startswith('AU')]
-        au_counts.update(aus)
+    label_map = {}
+    for _, row in gt_df.iterrows():
+        subject = row[subject_col]
+        level = row[anxiety_col]
+        if level in anxiety_mapping:
+            label_map[subject] = anxiety_mapping[level]
     
-    min_subjects = len(all_subjects_data) * 0.8
-    available_aus = sorted([au for au, count in au_counts.items() if count >= min_subjects])
+    print(f"\n📊 Label Distribution:")
+    for level, value in anxiety_mapping.items():
+        count = sum(1 for v in label_map.values() if v == value)
+        if count > 0:
+            print(f"   {level}: {count}")
     
-    print(f"\n📈 Using {len(available_aus)} AUs: {available_aus}")
-    
-    # Normalize data
-    print("🔄 Normalizing AU data...")
-    all_au_data = []
-    for subject_data in all_subjects_data.values():
-        subject_aus = subject_data[available_aus].fillna(0.0)
-        all_au_data.append(subject_aus.values)
-    
-    all_au_combined = np.vstack(all_au_data)
-    scaler = StandardScaler()
-    scaler.fit(all_au_combined)
-    
-    normalized_data = {}
-    for subject_id, data in all_subjects_data.items():
-        data_normalized = data.copy()
-        data_normalized[available_aus] = scaler.transform(data[available_aus].fillna(0.0))
-        normalized_data[subject_id] = data_normalized
-    
-    # Save scaler
-    scaler_file = os.path.join(MODELS_FOLDER, "au_scaler.pkl")
-    with open(scaler_file, 'wb') as f:
-        pickle.dump({'scaler': scaler, 'feature_names': available_aus}, f)
-    print(f"💾 Scaler saved to: {scaler_file}")
-    
-    return normalized_data, labels_dict, available_aus
+    return label_map, anxiety_mapping
 
-def time_warp(data, sigma=0.2):
-    """Apply time warping augmentation to temporal data"""
-    seq_len = data.shape[0]
+# ============================================
+# LOAD AU DATA
+# ============================================
+def load_au_data(label_map):
+    """Load AU data"""
+    print("\n" + "=" * 60)
+    print("📊 Loading AU Data")
+    print("=" * 60)
     
-    # Create random warping curve
-    warp_steps = np.arange(seq_len)
-    random_warps = np.random.normal(loc=1.0, scale=sigma, size=(seq_len,))
-    cumulative_warps = np.cumsum(random_warps)
+    if not AU_DATA_FOLDER.exists():
+        print(f"❌ Folder not found: {AU_DATA_FOLDER}")
+        return None
     
-    # Normalize to original length
-    cumulative_warps = cumulative_warps / cumulative_warps[-1] * (seq_len - 1)
+    all_data = {}
+    csv_files = list(AU_DATA_FOLDER.glob("*.csv"))
+    print(f"📁 Found {len(csv_files)} CSV files")
     
-    # Interpolate warped data
-    warped_data = np.zeros_like(data)
-    for feature_idx in range(data.shape[1]):
-        f = interpolate.interp1d(np.arange(seq_len), data[:, feature_idx], 
-                               kind='linear', fill_value='extrapolate')
-        warped_data[:, feature_idx] = f(cumulative_warps)
-    
-    return warped_data
-
-def magnitude_warp(data, sigma=0.2):
-    """Apply magnitude warping to features"""
-    seq_len, num_features = data.shape
-    
-    # Create smooth random curves for each feature
-    warped_data = data.copy()
-    for feature_idx in range(num_features):
-        # Generate smooth random multipliers
-        knot_points = np.random.uniform(0.5, 1.5, size=(5,))
-        knot_positions = np.linspace(0, seq_len-1, 5)
+    for csv_file in csv_files:
+        filename = csv_file.stem
+        subject_id = filename.replace('_10fps', '')
         
-        # Interpolate smooth curve
-        f = interpolate.interp1d(knot_positions, knot_points, kind='cubic')
-        multipliers = f(np.arange(seq_len))
-        
-        # Apply magnitude warping
-        warped_data[:, feature_idx] = data[:, feature_idx] * multipliers
-    
-    return warped_data
-
-def window_slice_shuffle(data, num_slices=4):
-    """Apply window slicing and shuffling"""
-    seq_len = data.shape[0]
-    slice_size = seq_len // num_slices
-    
-    # Create slices
-    slices = []
-    for i in range(num_slices):
-        start_idx = i * slice_size
-        end_idx = start_idx + slice_size if i < num_slices - 1 else seq_len
-        slices.append(data[start_idx:end_idx])
-    
-    # Shuffle slices
-    np.random.shuffle(slices)
-    
-    # Concatenate shuffled slices
-    return np.vstack(slices)
-
-def apply_advanced_time_series_augmentation(chunks, labels, augment_factor=6):
-    """Apply research-validated time series augmentation techniques"""
-    
-    print(f"🎯 Applying advanced time series augmentation (factor={augment_factor})...")
-    
-    augmented_chunks, augmented_labels = [], []
-    
-    for chunk, label in zip(chunks, labels):
-        # Original chunk
-        augmented_chunks.append(chunk)
-        augmented_labels.append(label)
-        
-        # 1. Time Warping (proven effective for anxiety detection)
-        for sigma in [0.1, 0.2]:
-            try:
-                warped_chunk = time_warp(chunk, sigma=sigma)
-                augmented_chunks.append(warped_chunk)
-                augmented_labels.append(label)
-            except:
-                # Fallback to simple temporal shift
-                shifted_chunk = np.roll(chunk, np.random.randint(-3, 4), axis=0)
-                augmented_chunks.append(shifted_chunk)
-                augmented_labels.append(label)
-        
-        # 2. Magnitude Warping (changes AU intensities)
-        try:
-            mag_warped = magnitude_warp(chunk, sigma=0.2)
-            augmented_chunks.append(mag_warped)
-            augmented_labels.append(label)
-        except:
-            # Fallback to amplitude scaling
-            scaled_chunk = chunk * np.random.uniform(0.8, 1.2)
-            augmented_chunks.append(scaled_chunk)
-            augmented_labels.append(label)
-        
-        # 3. Window Slice Shuffling
-        try:
-            shuffled_chunk = window_slice_shuffle(chunk)
-            augmented_chunks.append(shuffled_chunk)
-            augmented_labels.append(label)
-        except:
-            # Fallback to simple noise addition
-            noisy_chunk = chunk + np.random.normal(0, 0.01, chunk.shape)
-            augmented_chunks.append(noisy_chunk)
-            augmented_labels.append(label)
-        
-        # 4. Multiple noise levels
-        for noise_level in [0.005, 0.015]:
-            noisy_chunk = chunk + np.random.normal(0, noise_level, chunk.shape)
-            augmented_chunks.append(noisy_chunk)
-            augmented_labels.append(label)
-    
-    print(f"✅ Augmentation complete: {len(chunks)} → {len(augmented_chunks)} samples")
-    return np.array(augmented_chunks), np.array(augmented_labels)
-
-def apply_advanced_oversampling(train_chunks, train_labels, method='ADASYN'):
-    """Apply advanced oversampling techniques for better class balance"""
-    
-    print(f"⚖️ Applying advanced oversampling with {method}...")
-    print(f"📊 Before oversampling: {Counter(train_labels)}")
-    
-    # Reshape data for oversampling
-    n_samples, n_timesteps, n_features = train_chunks.shape
-    X_reshaped = train_chunks.reshape(n_samples, n_timesteps * n_features)
-    
-    try:
-        # Determine optimal parameters based on class distribution
-        min_class_count = min(Counter(train_labels).values())
-        k_neighbors = max(1, min(5, min_class_count - 1))
-        
-        # Apply advanced oversampling methods
-        if method == 'ADASYN':
-            # ADASYN focuses on difficult-to-classify samples (best for anxiety detection)
-            oversampler = ADASYN(n_neighbors=k_neighbors, random_state=42)
-        elif method == 'BorderlineSMOTE':
-            # BorderlineSMOTE focuses on borderline samples
-            oversampler = BorderlineSMOTE(k_neighbors=k_neighbors, random_state=42)
-        elif method == 'SVMSMOTE':
-            # SVMSMOTE uses SVM to identify support vectors
-            oversampler = SVMSMOTE(k_neighbors=k_neighbors, random_state=42)
-        else:
-            # Fallback to regular SMOTE
-            oversampler = SMOTE(k_neighbors=k_neighbors, random_state=42)
-        
-        # Apply oversampling
-        X_balanced, y_balanced = oversampler.fit_resample(X_reshaped, train_labels)
-        
-        # Reshape back to original format
-        X_balanced = X_balanced.reshape(-1, n_timesteps, n_features)
-        
-        print(f"✅ After {method}: {Counter(y_balanced)}")
-        
-        return X_balanced, y_balanced
-        
-    except Exception as e:
-        print(f"⚠️ {method} failed: {e}")
-        print("🔄 Falling back to basic augmentation...")
-        
-        # Fallback: Manual balancing through duplication
-        unique_labels = np.unique(train_labels)
-        max_count = max(Counter(train_labels).values())
-        
-        balanced_chunks, balanced_labels = [], []
-        
-        for label in unique_labels:
-            label_mask = train_labels == label
-            label_chunks = train_chunks[label_mask]
-            label_count = len(label_chunks)
-            
-            # Add original samples
-            balanced_chunks.extend(label_chunks)
-            balanced_labels.extend([label] * label_count)
-            
-            # Duplicate to reach max_count
-            if label_count < max_count:
-                needed = max_count - label_count
-                indices = np.random.choice(label_count, needed, replace=True)
-                balanced_chunks.extend(label_chunks[indices])
-                balanced_labels.extend([label] * needed)
-        
-        return np.array(balanced_chunks), np.array(balanced_labels)
-
-def create_super_enhanced_chunks(data_dict, labels_dict, available_aus, chunk_length=50, overlap=0.1):
-    """Create super enhanced dataset with advanced augmentation and oversampling"""
-    
-    chunks, labels, subject_ids = [], [], []
-    step_size = int(chunk_length * (1 - overlap))
-    
-    # Extract base chunks
-    for subject_id, df in data_dict.items():
-        if subject_id not in labels_dict:
+        if subject_id not in label_map:
             continue
-            
-        au_data = df[available_aus].values
-        anxiety_label = labels_dict[subject_id]
         
-        for start_idx in range(0, len(au_data) - chunk_length + 1, step_size):
-            chunk = au_data[start_idx:start_idx + chunk_length]
-            chunks.append(chunk)
-            labels.append(anxiety_label)
+        try:
+            df = pd.read_csv(csv_file)
+            
+            # Find AU columns
+            available_aus = [au for au in ANXIETY_AUS if au in df.columns]
+            
+            if len(available_aus) < 8:
+                continue
+            
+            # Confidence filter
+            if 'confidence' in df.columns:
+                df = df[df['confidence'] >= CONFIDENCE_THRESHOLD]
+            
+            # Check frames
+            if len(df) < MIN_FRAMES:
+                continue
+            
+            # Extract data
+            au_data = df[available_aus].fillna(0).values
+            
+            all_data[subject_id] = {
+                "data": au_data,
+                "label": label_map[subject_id],
+                "aus": available_aus,
+                "frames": len(df)
+            }
+            
+        except Exception as e:
+            continue
+    
+    print(f"✅ Loaded {len(all_data)} subjects")
+    
+    # Show distribution
+    labels = [item["label"] for item in all_data.values()]
+    print(f"   Distribution: {Counter(labels)}")
+    
+    return all_data
+
+# ============================================
+# NORMALIZE DATA
+# ============================================
+def normalize_data(all_data):
+    """Normalize AU data"""
+    print("\n" + "=" * 60)
+    print("🔄 Normalizing AU Data")
+    print("=" * 60)
+    
+    all_values = np.vstack([item["data"] for item in all_data.values()])
+    scaler = StandardScaler()
+    scaler.fit(all_values)
+    
+    for subject_id in all_data:
+        all_data[subject_id]["data"] = scaler.transform(all_data[subject_id]["data"])
+    
+    common_aus = list(set.intersection(*[set(item["aus"]) for item in all_data.values()]))
+    print(f"📈 Using {len(common_aus)} common AUs")
+    
+    return all_data, scaler
+
+# ============================================
+# CREATE SEQUENCES
+# ============================================
+def create_sequences(data, chunk_length=CHUNK_LENGTH, stride=STRIDE):
+    """Create overlapping sequences"""
+    print("\n" + "=" * 60)
+    print("🔄 Creating Sequences")
+    print("=" * 60)
+    print(f"   Sequence length: {chunk_length} frames")
+    print(f"   Stride: {stride} frames")
+    print(f"   Overlap: {chunk_length - stride} frames ({((chunk_length - stride)/chunk_length)*100:.1f}% overlap)")
+    
+    X, y, subject_ids = [], [], []
+    
+    for subject_id, item in data.items():
+        seq = item["data"]
+        label = item["label"]
+        
+        for start in range(0, len(seq) - chunk_length + 1, stride):
+            window = seq[start:start + chunk_length]
+            X.append(window)
+            y.append(label)
             subject_ids.append(subject_id)
     
-    chunks = np.array(chunks)
-    labels = np.array(labels)
+    X = np.array(X, dtype=np.float32)
+    y = np.array(y)
     
-    # Convert to numeric labels
-    label_mapping = {'mild': 0, 'moderate': 1, 'severe': 2}
-    numeric_labels = np.array([label_mapping[label] for label in labels])
+    print(f"\n✅ Created {len(X)} sequences")
+    print(f"   Shape: {X.shape}")
+    print(f"   Sequence distribution: {Counter(y)}")
     
-    # Enhanced stratified split by subjects
+    # Show how many sequences per video
+    seq_per_video = Counter(subject_ids)
+    print(f"\n   Sequences per video (avg): {np.mean(list(seq_per_video.values())):.1f}")
+    print(f"   Videos with >1 sequences: {sum(1 for v in seq_per_video.values() if v > 1)}")
+    
+    return X, y, subject_ids
+
+# ============================================
+# EXTRACT STATISTICAL FEATURES FOR XGBOOST
+# ============================================
+def extract_statistical_features(X):
+    """Extract statistical features"""
+    print("\n" + "=" * 60)
+    print("📊 Extracting Statistical Features")
+    print("=" * 60)
+    
+    n_samples = X.shape[0]
+    n_aus = X.shape[2]
+    features = []
+    
+    for sample_idx in range(n_samples):
+        sample_features = []
+        seq = X[sample_idx]
+        
+        for au_idx in range(n_aus):
+            au_values = seq[:, au_idx]
+            
+            # Basic statistics
+            sample_features.extend([
+                np.mean(au_values),
+                np.std(au_values),
+                np.max(au_values),
+                np.min(au_values),
+                np.median(au_values),
+                np.percentile(au_values, 25),
+                np.percentile(au_values, 75),
+                np.percentile(au_values, 90),
+            ])
+            
+            # Temporal features
+            diff_au = np.diff(au_values)
+            if len(diff_au) > 0:
+                sample_features.extend([
+                    np.mean(diff_au),
+                    np.std(diff_au),
+                    np.max(np.abs(diff_au)),
+                    np.sum(np.abs(diff_au)),
+                ])
+        
+        features.append(sample_features)
+    
+    features = np.array(features)
+    print(f"✅ Extracted {features.shape[1]} features per sequence")
+    
+    return features
+
+# ============================================
+# ATTENTION MECHANISMS
+# ============================================
+class Attention(nn.Module):
+    """Basic Attention mechanism"""
+    def __init__(self, hidden_size, bidirectional=True):
+        super(Attention, self).__init__()
+        self.hidden_size = hidden_size
+        self.bidirectional = bidirectional
+        
+        if bidirectional:
+            self.attention_weights = nn.Linear(hidden_size * 2, 1)
+        else:
+            self.attention_weights = nn.Linear(hidden_size, 1)
+    
+    def forward(self, lstm_output):
+        # lstm_output: (batch, seq_len, hidden_size * 2)
+        attention_scores = self.attention_weights(lstm_output)  # (batch, seq_len, 1)
+        attention_weights = torch.softmax(attention_scores, dim=1)
+        context_vector = torch.sum(attention_weights * lstm_output, dim=1)
+        return context_vector, attention_weights
+
+class MultiHeadSelfAttention(nn.Module):
+    """Multi-Head Self-Attention mechanism"""
+    def __init__(self, hidden_size, num_heads=8, dropout=0.1):
+        super(MultiHeadSelfAttention, self).__init__()
+        self.num_heads = num_heads
+        self.hidden_size = hidden_size
+        self.head_dim = hidden_size // num_heads
+        
+        assert self.head_dim * num_heads == hidden_size, "hidden_size must be divisible by num_heads"
+        
+        self.query = nn.Linear(hidden_size, hidden_size)
+        self.key = nn.Linear(hidden_size, hidden_size)
+        self.value = nn.Linear(hidden_size, hidden_size)
+        self.dropout = nn.Dropout(dropout)
+        self.out_proj = nn.Linear(hidden_size, hidden_size)
+        
+    def forward(self, x):
+        batch_size, seq_len, hidden_size = x.shape
+        
+        # Linear projections
+        Q = self.query(x).view(batch_size, seq_len, self.num_heads, self.head_dim).transpose(1, 2)
+        K = self.key(x).view(batch_size, seq_len, self.num_heads, self.head_dim).transpose(1, 2)
+        V = self.value(x).view(batch_size, seq_len, self.num_heads, self.head_dim).transpose(1, 2)
+        
+        # Attention scores
+        scores = torch.matmul(Q, K.transpose(-2, -1)) / (self.head_dim ** 0.5)
+        attention_weights = torch.softmax(scores, dim=-1)
+        attention_weights = self.dropout(attention_weights)
+        
+        # Apply attention to values
+        context = torch.matmul(attention_weights, V)
+        context = context.transpose(1, 2).contiguous().view(batch_size, seq_len, hidden_size)
+        
+        # Output projection
+        output = self.out_proj(context)
+        
+        return output, attention_weights
+
+# ============================================
+# MODEL 1: BiLSTM with Attention
+# ============================================
+class BiLSTMWithAttention(nn.Module):
+    """Bidirectional LSTM with Attention Layer"""
+    def __init__(self, input_size, hidden_size, num_layers, num_classes, dropout=0.3):
+        super(BiLSTMWithAttention, self).__init__()
+        
+        self.lstm = nn.LSTM(
+            input_size, 
+            hidden_size, 
+            num_layers, 
+            batch_first=True, 
+            bidirectional=True,
+            dropout=dropout if num_layers > 1 else 0
+        )
+        
+        # ✅ Attention Layer
+        self.attention = Attention(hidden_size, bidirectional=True)
+        
+        self.dropout = nn.Dropout(dropout)
+        self.fc = nn.Linear(hidden_size * 2, num_classes)
+        
+    def forward(self, x):
+        lstm_out, _ = self.lstm(x)
+        # Apply attention
+        context_vector, attention_weights = self.attention(lstm_out)
+        context_vector = self.dropout(context_vector)
+        output = self.fc(context_vector)
+        return output
+
+# ============================================
+# MODEL 2: CNN + BiLSTM + Attention
+# ============================================
+class CNNBiLSTMWithAttention(nn.Module):
+    """Complete model: Conv1D + BiLSTM + Attention"""
+    def __init__(self, input_size, hidden_size, num_layers, num_classes, dropout=0.3):
+        super(CNNBiLSTMWithAttention, self).__init__()
+        
+        # ✅ Conv1D layers
+        self.conv1 = nn.Conv1d(input_size, 64, kernel_size=3, padding=1)
+        self.bn1 = nn.BatchNorm1d(64)
+        self.conv2 = nn.Conv1d(64, 128, kernel_size=3, padding=1)
+        self.bn2 = nn.BatchNorm1d(128)
+        
+        self.pool = nn.MaxPool1d(2)
+        self.relu = nn.ReLU()
+        self.dropout_cnn = nn.Dropout(dropout)
+        
+        # ✅ Bidirectional LSTM
+        self.lstm = nn.LSTM(
+            128,  # After CNN layers
+            hidden_size, 
+            num_layers, 
+            batch_first=True, 
+            bidirectional=True,
+            dropout=dropout if num_layers > 1 else 0
+        )
+        
+        # ✅ Attention Layer
+        self.attention = Attention(hidden_size, bidirectional=True)
+        
+        # Final classifier
+        self.dropout = nn.Dropout(dropout)
+        self.fc = nn.Linear(hidden_size * 2, num_classes)
+        
+    def forward(self, x):
+        # Input: (batch, seq_len, features)
+        x = x.permute(0, 2, 1)  # (batch, features, seq_len)
+        
+        # CNN layers
+        x = self.relu(self.bn1(self.conv1(x)))
+        x = self.pool(x)
+        x = self.relu(self.bn2(self.conv2(x)))
+        x = self.pool(x)
+        x = self.dropout_cnn(x)
+        
+        # Prepare for LSTM: (batch, seq_len, features)
+        x = x.permute(0, 2, 1)
+        
+        # BiLSTM
+        lstm_out, _ = self.lstm(x)
+        
+        # Attention
+        context_vector, _ = self.attention(lstm_out)
+        
+        # Classification
+        context_vector = self.dropout(context_vector)
+        output = self.fc(context_vector)
+        
+        return output
+
+# ============================================
+# MODEL 3: Multi-Head Self-Attention + BiLSTM
+# ============================================
+class MultiHeadAttentionBiLSTM(nn.Module):
+    """Multi-Head Self-Attention + BiLSTM"""
+    def __init__(self, input_size, hidden_size, num_layers, num_classes, num_heads=4, dropout=0.3):
+        super(MultiHeadAttentionBiLSTM, self).__init__()
+        
+        # ✅ BiLSTM
+        self.lstm = nn.LSTM(
+            input_size, 
+            hidden_size, 
+            num_layers, 
+            batch_first=True, 
+            bidirectional=True,
+            dropout=dropout if num_layers > 1 else 0
+        )
+        
+        # ✅ Multi-Head Self-Attention
+        self.self_attention = MultiHeadSelfAttention(hidden_size * 2, num_heads, dropout)
+        
+        # Layer normalization and feed-forward
+        self.layer_norm = nn.LayerNorm(hidden_size * 2)
+        self.ffn = nn.Sequential(
+            nn.Linear(hidden_size * 2, hidden_size * 4),
+            nn.ReLU(),
+            nn.Dropout(dropout),
+            nn.Linear(hidden_size * 4, hidden_size * 2)
+        )
+        
+        self.dropout = nn.Dropout(dropout)
+        self.fc = nn.Linear(hidden_size * 2, num_classes)
+        
+    def forward(self, x):
+        # BiLSTM
+        lstm_out, _ = self.lstm(x)
+        
+        # Residual connection + Self-Attention
+        attention_out, _ = self.self_attention(lstm_out)
+        attended = self.layer_norm(lstm_out + attention_out)
+        
+        # Feed-forward network with residual
+        ffn_out = self.ffn(attended)
+        output = self.layer_norm(attended + ffn_out)
+        
+        # Global pooling and classification
+        pooled = torch.mean(output, dim=1)
+        pooled = self.dropout(pooled)
+        final_output = self.fc(pooled)
+        
+        return final_output
+
+# ============================================
+# PYTORCH DATASET
+# ============================================
+class AUDataset(Dataset):
+    def __init__(self, sequences, labels):
+        self.sequences = torch.FloatTensor(sequences)
+        self.labels = torch.LongTensor(labels)
+    
+    def __len__(self):
+        return len(self.labels)
+    
+    def __getitem__(self, idx):
+        return self.sequences[idx], self.labels[idx]
+
+# ============================================
+# TRAIN DEEP LEARNING MODEL
+# ============================================
+def train_dl_model(model, train_loader, val_loader, num_epochs, device, model_name):
+    """Train deep learning model and return training history"""
+    print(f"\n{'='*60}")
+    print(f"🚀 Training {model_name}")
+    print(f"{'='*60}")
+    
+    criterion = nn.CrossEntropyLoss()
+    optimizer = optim.Adam(model.parameters(), lr=LEARNING_RATE)
+    scheduler = optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode='min', patience=5, factor=0.5)
+    
+    history = {
+        'train_loss': [],
+        'val_loss': [],
+        'train_acc': [],
+        'val_acc': []
+    }
+    
+    for epoch in range(num_epochs):
+        # Training
+        model.train()
+        train_loss = 0
+        train_correct = 0
+        train_total = 0
+        
+        for sequences, labels in train_loader:
+            sequences, labels = sequences.to(device), labels.to(device)
+            
+            optimizer.zero_grad()
+            outputs = model(sequences)
+            loss = criterion(outputs, labels)
+            loss.backward()
+            optimizer.step()
+            
+            train_loss += loss.item()
+            _, predicted = torch.max(outputs.data, 1)
+            train_total += labels.size(0)
+            train_correct += (predicted == labels).sum().item()
+        
+        train_acc = 100 * train_correct / train_total
+        avg_train_loss = train_loss / len(train_loader)
+        
+        # Validation
+        model.eval()
+        val_loss = 0
+        val_correct = 0
+        val_total = 0
+        
+        with torch.no_grad():
+            for sequences, labels in val_loader:
+                sequences, labels = sequences.to(device), labels.to(device)
+                outputs = model(sequences)
+                loss = criterion(outputs, labels)
+                
+                val_loss += loss.item()
+                _, predicted = torch.max(outputs.data, 1)
+                val_total += labels.size(0)
+                val_correct += (predicted == labels).sum().item()
+        
+        val_acc = 100 * val_correct / val_total
+        avg_val_loss = val_loss / len(val_loader)
+        
+        # Update scheduler
+        scheduler.step(avg_val_loss)
+        
+        # Store history
+        history['train_loss'].append(avg_train_loss)
+        history['val_loss'].append(avg_val_loss)
+        history['train_acc'].append(train_acc)
+        history['val_acc'].append(val_acc)
+        
+        if (epoch + 1) % 5 == 0:
+            print(f'Epoch [{epoch+1}/{num_epochs}] '
+                  f'Train Loss: {avg_train_loss:.4f}, Train Acc: {train_acc:.2f}% | '
+                  f'Val Loss: {avg_val_loss:.4f}, Val Acc: {val_acc:.2f}%')
+    
+    return model, history
+
+# ============================================
+# VIDEO-LEVEL EVALUATION
+# ============================================
+def evaluate_video_level(model, X_val, y_val, subject_ids_val, model_type='xgboost', device='cpu'):
+    """Evaluate model at VIDEO level (not sequence level)"""
+    print("\n" + "=" * 60)
+    print(f"🎯 VIDEO-LEVEL EVALUATION FOR {model_type.upper()}")
+    print("=" * 60)
+    
+    if model_type in ['bilstm_attention', 'cnn_bilstm_attention', 'multihead_attention']:
+        # Deep learning model
+        model.eval()
+        val_tensor = torch.FloatTensor(X_val).to(device)
+        with torch.no_grad():
+            outputs = model(val_tensor)
+            _, y_pred_seq = torch.max(outputs, 1)
+            y_pred_seq = y_pred_seq.cpu().numpy()
+    else:
+        # XGBoost
+        y_pred_seq = model.predict(X_val)
+    
+    # Group predictions by video
+    video_predictions = {}
+    video_true_labels = {}
+    
+    for subject_id, pred, true in zip(subject_ids_val, y_pred_seq, y_val):
+        if subject_id not in video_predictions:
+            video_predictions[subject_id] = []
+            video_true_labels[subject_id] = true
+        video_predictions[subject_id].append(pred)
+    
+    # Apply majority voting
+    video_pred_final = []
+    video_true_final = []
+    video_names = []
+    
+    for subject_id in video_predictions.keys():
+        pred_counts = Counter(video_predictions[subject_id])
+        video_pred = pred_counts.most_common(1)[0][0]
+        video_pred_final.append(video_pred)
+        video_true_final.append(video_true_labels[subject_id])
+        video_names.append(subject_id)
+        
+        # Print details
+        print(f"\n{subject_id}:")
+        print(f"   True: {video_true_labels[subject_id]} ({['mild','moderate','severe'][video_true_labels[subject_id]]})")
+        print(f"   Sequence predictions: {dict(Counter(video_predictions[subject_id]))}")
+        print(f"   Final vote: {video_pred} ({['mild','moderate','severe'][video_pred]})")
+    
+    # Calculate video-level metrics
+    video_acc = accuracy_score(video_true_final, video_pred_final)
+    video_f1 = f1_score(video_true_final, video_pred_final, average='macro')
+    
+    print(f"\n📊 VIDEO-LEVEL RESULTS:")
+    print(f"   Total videos: {len(video_true_final)}")
+    print(f"   Accuracy: {video_acc:.4f} ({video_acc*100:.2f}%)")
+    print(f"   Macro F1: {video_f1:.4f}")
+    
+    # Confusion matrix
+    cm = confusion_matrix(video_true_final, video_pred_final)
+    
+    return video_acc, video_f1, cm, video_true_final, video_pred_final, video_names
+
+# ============================================
+# AUGMENT FEATURES FOR XGBOOST
+# ============================================
+def augment_features(features, labels, target_ratio=0.7):
+    """Augment minority classes"""
+    print("\n" + "=" * 60)
+    print("⚕️ Medical Noise Augmentation")
+    print("=" * 60)
+    
+    X_aug, y_aug = list(features), list(labels)
+    
+    counts = Counter(labels)
+    max_count = max(counts.values())
+    target = int(max_count * target_ratio)
+    
+    print(f"Current: {counts}")
+    print(f"Target per class: {target}")
+    
+    for cls in [1, 2]:
+        cls_mask = np.array(labels) == cls
+        cls_features = features[cls_mask]
+        current = len(cls_features)
+        
+        if current == 0 or current >= target:
+            continue
+        
+        needed = target - current
+        multiplier = int(np.ceil(needed / current))
+        
+        print(f"\nClass {cls}: {current} → {target} (+{needed})")
+        
+        for feat in cls_features:
+            for _ in range(multiplier):
+                noise = np.random.normal(0, 0.005, feat.shape)
+                X_aug.append(feat + noise)
+                y_aug.append(cls)
+    
+    X_aug = np.array(X_aug)
+    y_aug = np.array(y_aug)
+    
+    print(f"\n✅ After: {Counter(y_aug)}")
+    
+    return X_aug, y_aug
+
+# ============================================
+# TRAIN XGBOOST
+# ============================================
+def train_xgboost(X_train, y_train, X_val, y_val):
+    """Train XGBoost"""
+    print("\n" + "=" * 60)
+    print("🚀 Training XGBoost")
+    print("=" * 60)
+    
+    counts = Counter(y_train)
+    total = len(y_train)
+    scale = total / (3 * counts.get(1, 1))
+    
+    model = xgb.XGBClassifier(
+        n_estimators=500,
+        max_depth=5,
+        learning_rate=0.05,
+        subsample=0.8,
+        colsample_bytree=0.8,
+        reg_lambda=1.5,
+        reg_alpha=0.5,
+        scale_pos_weight=scale,
+        min_child_weight=3,
+        random_state=RANDOM_STATE,
+        objective='multi:softprob',
+        num_class=3,
+        eval_metric='mlogloss'
+    )
+    
+    model.fit(
+        X_train, y_train,
+        eval_set=[(X_val, y_val)],
+        early_stopping_rounds=30,
+        verbose=False
+    )
+    
+    return model
+
+# ============================================
+# PLOTTING FUNCTIONS
+# ============================================
+def plot_training_history(histories, output_folder):
+    """Plot training history for all models"""
+    fig, axes = plt.subplots(2, 2, figsize=(15, 10))
+    
+    # Plot losses
+    ax = axes[0, 0]
+    for model_name, history in histories.items():
+        if 'train_loss' in history:
+            ax.plot(history['train_loss'], label=f'{model_name} Train')
+            ax.plot(history['val_loss'], label=f'{model_name} Val', linestyle='--')
+    ax.set_xlabel('Epoch')
+    ax.set_ylabel('Loss')
+    ax.set_title('Training and Validation Loss')
+    ax.legend()
+    ax.grid(True, alpha=0.3)
+    
+    # Plot accuracies
+    ax = axes[0, 1]
+    for model_name, history in histories.items():
+        if 'train_acc' in history:
+            ax.plot(history['train_acc'], label=f'{model_name} Train')
+            ax.plot(history['val_acc'], label=f'{model_name} Val', linestyle='--')
+    ax.set_xlabel('Epoch')
+    ax.set_ylabel('Accuracy (%)')
+    ax.set_title('Training and Validation Accuracy')
+    ax.legend()
+    ax.grid(True, alpha=0.3)
+    
+    plt.tight_layout()
+    plt.savefig(output_folder / 'training_history.png', dpi=300)
+    plt.show()
+
+def plot_confusion_matrices(cm_dict, output_folder):
+    """Plot confusion matrices for all models"""
+    num_models = len(cm_dict)
+    fig, axes = plt.subplots(1, num_models, figsize=(5*num_models, 5))
+    
+    if num_models == 1:
+        axes = [axes]
+    
+    classes = ['mild', 'moderate', 'severe']
+    
+    for idx, (model_name, cm) in enumerate(cm_dict.items()):
+        ax = axes[idx]
+        sns.heatmap(cm, annot=True, fmt='d', cmap='Blues',
+                   xticklabels=classes, yticklabels=classes, ax=ax)
+        ax.set_title(f'{model_name}\nVideo-Level Confusion Matrix')
+        ax.set_xlabel('Predicted')
+        ax.set_ylabel('Actual')
+    
+    plt.tight_layout()
+    plt.savefig(output_folder / 'confusion_matrices.png', dpi=300)
+    plt.show()
+
+def plot_final_comparison(results_df, output_folder):
+    """Plot final comparison of all models"""
+    fig, ax = plt.subplots(figsize=(12, 6))
+    
+    models = results_df['Model']
+    video_acc = results_df['Video_Accuracy'] * 100
+    
+    # Color gradient based on accuracy
+    colors = plt.cm.viridis(video_acc / 100)
+    
+    bars = ax.bar(models, video_acc, color=colors, edgecolor='black', linewidth=1.5)
+    
+    ax.set_xlabel('Model', fontsize=12)
+    ax.set_ylabel('Video-Level Accuracy (%)', fontsize=12)
+    ax.set_title('Model Performance Comparison (30 Epochs)', fontsize=14, fontweight='bold')
+    ax.set_ylim([0, 100])
+    ax.grid(True, alpha=0.3, axis='y')
+    
+    # Add value labels on bars
+    for bar, acc in zip(bars, video_acc):
+        ax.text(bar.get_x() + bar.get_width()/2., bar.get_height() + 1,
+               f'{acc:.1f}%', ha='center', va='bottom', fontsize=10, fontweight='bold')
+    
+    plt.xticks(rotation=15, ha='right')
+    plt.tight_layout()
+    plt.savefig(output_folder / 'final_comparison.png', dpi=300)
+    plt.show()
+
+# ============================================
+# MAIN PIPELINE
+# ============================================
+def main():
+    print("=" * 80)
+    print("🚀 ANXIETY DETECTION - 4 MODEL COMPARISON (WITH ATTENTION)")
+    print("=" * 80)
+    print(f"📁 AU Data: {AU_DATA_FOLDER}")
+    print(f"📄 Ground Truth: {GROUND_TRUTH_FILE}")
+    print(f"\n📊 Configuration:")
+    print(f"   Sequence length: {CHUNK_LENGTH} frames")
+    print(f"   Overlap: {CHUNK_LENGTH - STRIDE} frames ({((CHUNK_LENGTH - STRIDE)/CHUNK_LENGTH)*100:.1f}%)")
+    print(f"   Epochs: {EPOCHS}")
+    print(f"   Models: XGBoost, BiLSTM+Attention, CNN+BiLSTM+Attention, MultiHead+BiLSTM")
+    print("=" * 80)
+    
+    # Create output folder
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    output_folder = MAIN_FOLDER / f"model_comparison_attention_{timestamp}"
+    output_folder.mkdir(exist_ok=True)
+    
+    # Load data
+    label_map, anxiety_mapping = load_ground_truth()
+    if label_map is None:
+        return
+    
+    data = load_au_data(label_map)
+    if data is None or len(data) == 0:
+        return
+    
+    # Normalize
+    data, scaler = normalize_data(data)
+    
+    # Create sequences
+    X, y, subject_ids = create_sequences(data)
+    
+    # Split by subject (no leakage)
+    print("\n" + "=" * 60)
+    print("📊 Train/Validation Split (by subject)")
+    print("=" * 60)
+    
     unique_subjects = list(set(subject_ids))
-    subject_labels = []
+    subject_labels = [data[s]["label"] for s in unique_subjects]
     
-    for subject in unique_subjects:
-        subject_mask = np.array(subject_ids) == subject
-        subject_label = numeric_labels[subject_mask][0]
-        subject_labels.append(subject_label)
-    
-    # Use 25% validation for more stable training with augmented data
-    sss = StratifiedShuffleSplit(n_splits=1, test_size=0.25, random_state=42)
-    train_idx, val_idx = next(sss.split(unique_subjects, subject_labels))
-    
-    train_subjects = [unique_subjects[i] for i in train_idx]
-    val_subjects = [unique_subjects[i] for i in val_idx]
+    train_subjects, val_subjects = train_test_split(
+        unique_subjects, test_size=TEST_SIZE, stratify=subject_labels, random_state=RANDOM_STATE
+    )
     
     train_mask = np.array([s in train_subjects for s in subject_ids])
     val_mask = np.array([s in val_subjects for s in subject_ids])
     
-    train_chunks = chunks[train_mask]
-    train_labels = numeric_labels[train_mask]
-    val_chunks = chunks[val_mask]
-    val_labels = numeric_labels[val_mask]
+    X_train_raw = X[train_mask]
+    y_train = y[train_mask]
+    X_val_raw = X[val_mask]
+    y_val = y[val_mask]
+    subject_ids_val = [subject_ids[i] for i in range(len(subject_ids)) if val_mask[i]]
     
-    print(f"🎯 Dataset before enhancement:")
-    print(f"📊 Training: {len(train_chunks)} | Validation: {len(val_chunks)}")
-    print(f"📊 Train distribution: {Counter(train_labels)}")
-    print(f"📊 Val distribution: {Counter(val_labels)}")
+    print(f"Train subjects: {len(train_subjects)}")
+    print(f"Val subjects: {len(val_subjects)}")
+    print(f"Train sequences: {len(X_train_raw)}")
+    print(f"Val sequences: {len(X_val_raw)}")
     
-    # STEP 1: Apply advanced time series augmentation
-    train_chunks, train_labels = apply_advanced_time_series_augmentation(
-        train_chunks, train_labels, augment_factor=6)
+    # Extract statistical features for XGBoost
+    features_train = extract_statistical_features(X_train_raw)
+    features_val = extract_statistical_features(X_val_raw)
     
-    # STEP 2: Apply advanced oversampling (try multiple methods)
-    oversampling_methods = ['ADASYN', 'BorderlineSMOTE', 'SVMSMOTE']
-    best_method = None
-    best_balance_score = float('inf')
+    # Augment features for XGBoost
+    X_train_xgb, y_train_xgb = augment_features(features_train, y_train, target_ratio=0.7)
     
-    for method in oversampling_methods:
-        try:
-            temp_chunks, temp_labels = apply_advanced_oversampling(
-                train_chunks, train_labels, method=method)
-            
-            # Calculate balance score (lower is better)
-            class_counts = Counter(temp_labels)
-            balance_score = max(class_counts.values()) - min(class_counts.values())
-            
-            if balance_score < best_balance_score:
-                best_balance_score = balance_score
-                best_method = method
-                train_chunks_balanced = temp_chunks
-                train_labels_balanced = temp_labels
-            
-            print(f"✅ {method} balance score: {balance_score}")
-            
-        except Exception as e:
-            print(f"❌ {method} failed: {e}")
-            continue
+    # Device configuration
+    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+    print(f"\n💻 Using device: {device}")
     
-    if best_method:
-        train_chunks = train_chunks_balanced
-        train_labels = train_labels_balanced
-        print(f"🏆 Best oversampling method: {best_method}")
+    # Prepare data loaders for deep learning models
+    train_dataset = AUDataset(X_train_raw, y_train)
+    val_dataset = AUDataset(X_val_raw, y_val)
     
-    print(f"✅ Final super enhanced dataset:")
-    print(f"📊 Training: {len(train_chunks)} | Validation: {len(val_chunks)}")
-    print(f"📊 Enhanced train distribution: {Counter(train_labels)}")
+    train_loader = DataLoader(train_dataset, batch_size=BATCH_SIZE, shuffle=True)
+    val_loader = DataLoader(val_dataset, batch_size=BATCH_SIZE, shuffle=False)
     
-    return train_chunks, train_labels, val_chunks, val_labels, label_mapping
-
-def create_enhanced_bilstm_model_v2(input_shape):
-    """Create enhanced BiLSTM model optimized for oversampled data"""
+    # Store results
+    results = {}
+    histories = {}
+    video_cms = {}
     
-    inputs = tf.keras.Input(shape=input_shape, name='au_input')
+    input_size = X.shape[2]
+    num_classes = 3
     
-    # Enhanced CNN feature extraction with better regularization
-    x = layers.Conv1D(32, kernel_size=7, activation='relu', padding='same', name='conv1d_1')(inputs)
-    x = layers.BatchNormalization(name='bn_1')(x)
-    x = layers.Dropout(0.15, name='dropout_1')(x)  # Reduced dropout for larger dataset
+    # ============================================
+    # MODEL 1: XGBoost (Baseline)
+    # ============================================
+    xgb_model = train_xgboost(X_train_xgb, y_train_xgb, features_val, y_val)
     
-    x = layers.Conv1D(64, kernel_size=5, activation='relu', padding='same', name='conv1d_2')(x)
-    x = layers.BatchNormalization(name='bn_2')(x)
-    x = layers.Dropout(0.2, name='dropout_2')(x)
-    
-    x = layers.Conv1D(128, kernel_size=3, activation='relu', padding='same', name='conv1d_3')(x)
-    x = layers.BatchNormalization(name='bn_3')(x)
-    x = layers.MaxPooling1D(pool_size=2, name='maxpool_1')(x)
-    x = layers.Dropout(0.25, name='dropout_3')(x)
-    
-    # Enhanced bidirectional LSTM layers with attention-like mechanism
-    x = layers.Bidirectional(
-        layers.LSTM(128, return_sequences=True, dropout=0.25, recurrent_dropout=0.25, 
-                   kernel_regularizer=tf.keras.regularizers.l2(0.0005), name='lstm_1'),
-        merge_mode='concat',
-        name='bilstm_1'
-    )(x)
-    x = layers.Dropout(0.3, name='dropout_4')(x)
-    
-    # Attention mechanism for better sequence modeling
-    attention = layers.Dense(1, activation='tanh')(x)
-    attention = layers.Flatten()(attention)
-    attention = layers.Activation('softmax')(attention)
-    attention = layers.RepeatVector(256)(attention)  # 128*2 for bidirectional
-    attention = layers.Permute([2, 1])(attention)
-    
-    # Apply attention
-    x_attended = layers.multiply([x, attention])
-    x = layers.Lambda(lambda xin: tf.reduce_sum(xin, axis=1))(x_attended)
-    
-    # Enhanced dense layers
-    x = layers.Dense(256, activation='relu', 
-                    kernel_regularizer=tf.keras.regularizers.l2(0.01), name='dense_1')(x)
-    x = layers.Dropout(0.4, name='dropout_5')(x)
-    
-    x = layers.Dense(128, activation='relu',
-                    kernel_regularizer=tf.keras.regularizers.l2(0.01), name='dense_2')(x)
-    x = layers.Dropout(0.3, name='dropout_6')(x)
-    
-    x = layers.Dense(64, activation='relu',
-                    kernel_regularizer=tf.keras.regularizers.l2(0.01), name='dense_3')(x)
-    x = layers.Dropout(0.2, name='dropout_7')(x)
-    
-    # Output layer
-    outputs = layers.Dense(3, activation='softmax', name='predictions')(x)
-    
-    model = Model(inputs, outputs, name='super_enhanced_bilstm_anxiety_detection')
-    return model
-
-def create_super_advanced_callbacks(models_folder):
-    """Create super advanced callbacks for optimal training with oversampled data"""
-    
-    callbacks_list = [
-        # More patient early stopping for oversampled data
-        callbacks.EarlyStopping(
-            monitor='val_accuracy',
-            patience=50,  # More patience for larger dataset
-            restore_best_weights=True,
-            verbose=1,
-            mode='max',
-            min_delta=0.0005  # Smaller improvement threshold
-        ),
-        
-        # Advanced learning rate scheduling
-        callbacks.ReduceLROnPlateau(
-            monitor='val_accuracy',
-            factor=0.85,  # Less aggressive reduction
-            patience=20,  # More patience
-            min_lr=1e-8,
-            verbose=1,
-            mode='max',
-            cooldown=8
-        ),
-        
-        # Model checkpoint with validation accuracy
-        callbacks.ModelCheckpoint(
-            os.path.join(models_folder, "best_super_enhanced_bilstm.weights.h5"),
-            monitor='val_accuracy',
-            save_best_only=True,
-            save_weights_only=True,
-            verbose=1,
-            mode='max'
-        ),
-        
-        # Learning rate logger
-        callbacks.CSVLogger(
-            os.path.join(models_folder, "super_enhanced_training_log.csv"),
-            append=True
-        )
-    ]
-    
-    return callbacks_list
-
-def train_super_enhanced_bilstm(train_chunks, train_labels, val_chunks, val_labels, epochs=200):
-    """Train super enhanced BiLSTM with advanced oversampling optimizations"""
-    
-    print(f"\n🏗️ Building SUPER Enhanced BiLSTM model for input shape: {train_chunks.shape[1:]}")
-    model = create_enhanced_bilstm_model_v2(train_chunks.shape[1:])
-    
-    # Print detailed model summary
-    print(f"\n📋 Super Enhanced BiLSTM Model Architecture:")
-    model.summary()
-    
-    # Enhanced class weights (less aggressive since data is balanced)
-    class_weights = compute_class_weight(
-        'balanced',
-        classes=np.unique(train_labels),
-        y=train_labels
-    )
-    # Scale down class weights since we have oversampled data
-    class_weight_dict = {i: max(0.5, min(2.0, weight)) for i, weight in enumerate(class_weights)}
-    print(f"📊 Adjusted class weights: {class_weight_dict}")
-    
-    # Advanced optimizer for larger dataset
-    initial_lr = 0.0002  # Slightly lower LR for stability
-    optimizer = tf.keras.optimizers.Adam(
-        learning_rate=initial_lr,
-        beta_1=0.9,
-        beta_2=0.999,
-        epsilon=1e-07,
-        clipnorm=0.8  # Tighter gradient clipping
+    video_acc, video_f1, cm, _, _, _ = evaluate_video_level(
+        xgb_model, features_val, y_val, subject_ids_val, model_type='xgboost'
     )
     
-    model.compile(
-        optimizer=optimizer,
-        loss='sparse_categorical_crossentropy',
-        metrics=['accuracy']
+    results['XGBoost'] = {'video_acc': video_acc, 'video_f1': video_f1}
+    video_cms['XGBoost'] = cm
+    
+    # ============================================
+    # MODEL 2: BiLSTM + Attention
+    # ============================================
+    bilstm_attn = BiLSTMWithAttention(input_size, HIDDEN_SIZE, NUM_LAYERS, num_classes, dropout=0.3).to(device)
+    bilstm_attn, bilstm_history = train_dl_model(bilstm_attn, train_loader, val_loader, EPOCHS, device, "BiLSTM + Attention")
+    
+    histories['BiLSTM+Attention'] = bilstm_history
+    
+    video_acc, video_f1, cm, _, _, _ = evaluate_video_level(
+        bilstm_attn, X_val_raw, y_val, subject_ids_val, model_type='bilstm_attention', device=device
     )
     
-    # Create super advanced callbacks
-    callbacks_list = create_super_advanced_callbacks(MODELS_FOLDER)
+    results['BiLSTM+Attention'] = {'video_acc': video_acc, 'video_f1': video_f1}
+    video_cms['BiLSTM+Attention'] = cm
     
-    print(f"\n🚀 Training SUPER Enhanced BiLSTM...")
-    print(f"📊 Training: {len(train_chunks)} | Validation: {len(val_chunks)}")
-    print(f"🎯 Target: >75% validation accuracy (vs previous 66.8%)")
+    # ============================================
+    # MODEL 3: CNN + BiLSTM + Attention
+    # ============================================
+    cnn_bilstm_attn = CNNBiLSTMWithAttention(input_size, HIDDEN_SIZE, NUM_LAYERS, num_classes, dropout=0.3).to(device)
+    cnn_bilstm_attn, cnn_history = train_dl_model(cnn_bilstm_attn, train_loader, val_loader, EPOCHS, device, "CNN + BiLSTM + Attention")
     
-    # Train with super enhanced settings
-    history = model.fit(
-        train_chunks, train_labels,
-        validation_data=(val_chunks, val_labels),
-        epochs=epochs,
-        batch_size=16,  # Larger batch size for stability with more data
-        callbacks=callbacks_list,
-        class_weight=class_weight_dict,
-        verbose=1,
-        shuffle=True,
-        validation_freq=1
+    histories['CNN+BiLSTM+Attention'] = cnn_history
+    
+    video_acc, video_f1, cm, _, _, _ = evaluate_video_level(
+        cnn_bilstm_attn, X_val_raw, y_val, subject_ids_val, model_type='cnn_bilstm_attention', device=device
     )
     
-    # Save comprehensive training history
-    history_df = pd.DataFrame(history.history)
-    history_file = os.path.join(RESULTS_FOLDER, "super_enhanced_bilstm_history.csv")
-    history_df.to_csv(history_file, index=False)
-    print(f"📊 Super enhanced training history saved: {history_file}")
+    results['CNN+BiLSTM+Attention'] = {'video_acc': video_acc, 'video_f1': video_f1}
+    video_cms['CNN+BiLSTM+Attention'] = cm
     
-    # Create comprehensive visualization
-    create_super_enhanced_graphs(history_df)
+    # ============================================
+    # MODEL 4: Multi-Head Self-Attention + BiLSTM
+    # ============================================
+    multihead_attn = MultiHeadAttentionBiLSTM(input_size, HIDDEN_SIZE, NUM_LAYERS, num_classes, NUM_HEADS, dropout=0.3).to(device)
+    multihead_attn, multihead_history = train_dl_model(multihead_attn, train_loader, val_loader, EPOCHS, device, "MultiHead Attention + BiLSTM")
     
-    return model, history_df
-
-def create_super_enhanced_graphs(history_df):
-    """Create comprehensive graphs for super enhanced training"""
+    histories['MultiHead+BiLSTM'] = multihead_history
     
-    print("📊 Creating super enhanced training analysis...")
+    video_acc, video_f1, cm, _, _, _ = evaluate_video_level(
+        multihead_attn, X_val_raw, y_val, subject_ids_val, model_type='multihead_attention', device=device
+    )
     
-    try:
-        fig, ((ax1, ax2), (ax3, ax4)) = plt.subplots(2, 2, figsize=(20, 16))
-        
-        epochs = range(1, len(history_df) + 1)
-        
-        # Enhanced accuracy plot
-        ax1.plot(epochs, history_df['accuracy'], 'b-', linewidth=2, alpha=0.7, label='Training Accuracy')
-        ax1.plot(epochs, history_df['val_accuracy'], 'r-', linewidth=2, alpha=0.7, label='Validation Accuracy')
-        
-        # Add milestone lines
-        ax1.axhline(y=0.7, color='green', linestyle='--', alpha=0.6, label='Target: 70%')
-        ax1.axhline(y=0.75, color='orange', linestyle='--', alpha=0.6, label='Excellent: 75%')
-        ax1.axhline(y=0.8, color='purple', linestyle='--', alpha=0.6, label='Outstanding: 80%')
-        
-        # Mark best validation accuracy
-        best_val_idx = history_df['val_accuracy'].idxmax()
-        best_val_acc = history_df['val_accuracy'].max()
-        ax1.plot(best_val_idx + 1, best_val_acc, 'r*', markersize=20, 
-                label=f'Best Val: {best_val_acc:.3f} ({best_val_acc*100:.1f}%)')
-        
-        ax1.set_title('Super Enhanced BiLSTM: Training Progress', fontsize=16, fontweight='bold')
-        ax1.set_xlabel('Epoch')
-        ax1.set_ylabel('Accuracy')
-        ax1.legend()
-        ax1.grid(True, alpha=0.3)
-        ax1.set_ylim([0, 1])
-        
-        # Loss comparison
-        ax2.plot(epochs, history_df['loss'], 'b-', linewidth=2, alpha=0.7, label='Training Loss')
-        ax2.plot(epochs, history_df['val_loss'], 'r-', linewidth=2, alpha=0.7, label='Validation Loss')
-        ax2.set_title('Super Enhanced BiLSTM: Loss Curves', fontsize=16, fontweight='bold')
-        ax2.set_xlabel('Epoch')
-        ax2.set_ylabel('Loss')
-        ax2.legend()
-        ax2.grid(True, alpha=0.3)
-        
-        # Improvement tracking
-        baseline_acc = 0.668  # Previous best performance
-        current_best = best_val_acc
-        improvement = (current_best - baseline_acc) * 100
-        
-        improvement_data = (history_df['val_accuracy'] - baseline_acc) * 100
-        ax3.plot(epochs, improvement_data, 'g-', linewidth=3, label='Improvement over Baseline')
-        ax3.axhline(y=0, color='black', linestyle='-', alpha=0.5, label='Baseline (66.8%)')
-        ax3.axhline(y=5, color='orange', linestyle='--', alpha=0.6, label='+5% Target')
-        ax3.axhline(y=10, color='red', linestyle='--', alpha=0.6, label='+10% Excellent')
-        ax3.fill_between(epochs, 0, improvement_data, alpha=0.3, color='green')
-        
-        ax3.set_title('Performance Improvement Analysis', fontsize=16, fontweight='bold')
-        ax3.set_xlabel('Epoch')
-        ax3.set_ylabel('Improvement (%)')
-        ax3.legend()
-        ax3.grid(True, alpha=0.3)
-        
-        # Results summary
-        final_train_acc = history_df['accuracy'].iloc[-1]
-        final_val_acc = history_df['val_accuracy'].iloc[-1]
-        best_val_epoch = best_val_idx + 1
-        
-        # Performance status
-        if current_best > 0.8:
-            status = "🏆 OUTSTANDING"
-            color = "gold"
-        elif current_best > 0.75:
-            status = "🎉 EXCELLENT"  
-            color = "green"
-        elif current_best > 0.7:
-            status = "✅ TARGET ACHIEVED"
-            color = "blue"
-        else:
-            status = "📈 IMPROVING"
-            color = "orange"
-        
-        summary_text = [
-            '🎯 SUPER ENHANCED RESULTS',
-            '',
-            f'Best Validation Accuracy: {current_best:.4f} ({current_best*100:.2f}%)',
-            f'Improvement over Baseline: +{improvement:.2f}%',
-            f'Final Training Accuracy: {final_train_acc:.4f} ({final_train_acc*100:.2f}%)',
-            f'Best Achieved at Epoch: {best_val_epoch}',
-            '',
-            '📊 PERFORMANCE STATUS',
-            f'Result: {status}',
-            f'Target (70%): {"✅ ACHIEVED" if current_best >= 0.7 else "❌ NOT YET"}',
-            f'Clinical Grade: {"✅ YES" if current_best >= 0.75 else "⚠️ CLOSE" if current_best >= 0.7 else "❌ NO"}',
-            '',
-            '🚀 ENHANCEMENTS APPLIED',
-            '• Advanced Time Series Augmentation',
-            '• ADASYN/BorderlineSMOTE Oversampling',  
-            '• Attention Mechanism in BiLSTM',
-            '• Optimized Training Parameters'
-        ]
-        
-        y_pos = 0.95
-        for text in summary_text:
-            if any(x in text for x in ['RESULTS', 'STATUS', 'ENHANCEMENTS']):
-                ax4.text(0.05, y_pos, text, fontsize=14, fontweight='bold',
-                        transform=ax4.transAxes, color=color if 'STATUS' in text else 'black')
-            else:
-                ax4.text(0.05, y_pos, text, fontsize=12, fontweight='normal',
-                        transform=ax4.transAxes)
-            y_pos -= 0.05
-        
-        ax4.set_title('Super Enhanced Training Summary', fontsize=16, fontweight='bold')
-        ax4.axis('off')
-        
-        plt.tight_layout()
-        
-        # Save comprehensive analysis
-        graph_path = os.path.join(GRAPHS_FOLDER, "super_enhanced_bilstm_analysis.png")
-        plt.savefig(graph_path, dpi=300, bbox_inches='tight')
-        plt.close()
-        
-        print(f"📊 Super enhanced analysis saved to: {GRAPHS_FOLDER}")
-        
-    except Exception as e:
-        print(f"⚠️ Warning: Could not create graphs - {e}")
-
-def evaluate_super_enhanced_model(model, val_chunks, val_labels, label_mapping):
-    """Comprehensive evaluation with comparison to baseline"""
+    results['MultiHead+BiLSTM'] = {'video_acc': video_acc, 'video_f1': video_f1}
+    video_cms['MultiHead+BiLSTM'] = cm
     
-    print("\n🔍 Super Enhanced BiLSTM Comprehensive Evaluation...")
+    # ============================================
+    # COMPARISON SUMMARY
+    # ============================================
+    print("\n" + "=" * 80)
+    print("📊 FINAL MODEL COMPARISON - VIDEO-LEVEL ACCURACY")
+    print("=" * 80)
     
-    # Basic evaluation
-    final_loss, final_accuracy = model.evaluate(val_chunks, val_labels, verbose=0)
-    baseline_accuracy = 0.668  # Previous best result
-    improvement = (final_accuracy - baseline_accuracy) * 100
+    comparison_df = pd.DataFrame([
+        {
+            'Model': model_name,
+            'Video_Accuracy': results[model_name]['video_acc'],
+            'Video_F1_Score': results[model_name]['video_f1']
+        }
+        for model_name in results.keys()
+    ]).sort_values('Video_Accuracy', ascending=False)
     
-    print(f"📈 Final Validation Accuracy: {final_accuracy:.4f} ({final_accuracy*100:.2f}%)")
-    print(f"📊 Baseline Accuracy: {baseline_accuracy:.4f} ({baseline_accuracy*100:.2f}%)")
-    print(f"🚀 Improvement: +{improvement:.2f} percentage points")
-    print(f"📉 Final Validation Loss: {final_loss:.4f}")
+    print(comparison_df.to_string(index=False))
     
-    # Detailed predictions
-    predictions = model.predict(val_chunks, verbose=0)
-    predicted_classes = np.argmax(predictions, axis=1)
-    prediction_confidences = np.max(predictions, axis=1)
+    # Find best model
+    best_model = comparison_df.iloc[0]['Model']
+    best_acc = comparison_df.iloc[0]['Video_Accuracy']
+    print(f"\n🏆 BEST MODEL: {best_model} with {best_acc*100:.2f}% video-level accuracy")
     
-    # Enhanced classification report
-    print("\n📊 Enhanced Classification Analysis:")
-    reverse_mapping = {v: k for k, v in label_mapping.items()}
-    target_names = [reverse_mapping[i] for i in range(3)]
+    # Plot all graphs
+    plot_training_history(histories, output_folder)
+    plot_confusion_matrices(video_cms, output_folder)
+    plot_final_comparison(comparison_df, output_folder)
     
-    report = classification_report(val_labels, predicted_classes, 
-                                 target_names=target_names, 
-                                 output_dict=True, zero_division=0)
+    # Save results
+    comparison_df.to_csv(output_folder / 'model_comparison.csv', index=False)
     
-    print(f"\n🎯 Per-Class Performance Analysis:")
-    for class_name, metrics in report.items():
-        if isinstance(metrics, dict) and class_name != 'accuracy':
-            precision = metrics['precision']
-            recall = metrics['recall']
-            f1 = metrics['f1-score']
-            support = metrics['support']
-            
-            # Performance indicators
-            if f1 > 0.8:
-                status = "🏆 EXCELLENT"
-            elif f1 > 0.7:
-                status = "✅ GOOD"
-            elif f1 > 0.5:
-                status = "📈 FAIR"
-            else:
-                status = "⚠️ NEEDS WORK"
-            
-            print(f"   {status} {class_name.capitalize()}: "
-                  f"Precision={precision:.3f}, Recall={recall:.3f}, "
-                  f"F1={f1:.3f}, Support={support}")
+    # Save detailed report
+    with open(output_folder / 'detailed_report.txt', 'w') as f:
+        f.write("=" * 80 + "\n")
+        f.write("MODEL COMPARISON REPORT (WITH ATTENTION MECHANISMS)\n")
+        f.write("=" * 80 + "\n\n")
+        
+        f.write(f"Configuration:\n")
+        f.write(f"  Sequence length: {CHUNK_LENGTH} frames\n")
+        f.write(f"  Stride: {STRIDE} frames\n")
+        f.write(f"  Epochs: {EPOCHS}\n")
+        f.write(f"  Hidden Size: {HIDDEN_SIZE}\n")
+        f.write(f"  Num Layers: {NUM_LAYERS}\n")
+        f.write(f"  Num Heads (MultiHead): {NUM_HEADS}\n")
+        f.write(f"  Train subjects: {len(train_subjects)}\n")
+        f.write(f"  Validation subjects: {len(val_subjects)}\n\n")
+        
+        f.write("Model Performance (Video-Level):\n")
+        for model_name in results.keys():
+            f.write(f"\n{model_name}:\n")
+            f.write(f"  Accuracy: {results[model_name]['video_acc']:.4f} ({results[model_name]['video_acc']*100:.2f}%)\n")
+            f.write(f"  F1-Score: {results[model_name]['video_f1']:.4f}\n")
+        
+        f.write(f"\n🏆 Best Model: {best_model} with {best_acc*100:.2f}% accuracy\n")
+        
+        # Add model architecture details
+        f.write(f"\n{'='*60}\n")
+        f.write("MODEL ARCHITECTURES:\n")
+        f.write(f"{'='*60}\n")
+        f.write("\n1. XGBoost: Traditional ML with statistical features\n")
+        f.write("2. BiLSTM+Attention: Bidirectional LSTM + Basic Attention\n")
+        f.write("3. CNN+BiLSTM+Attention: Conv1D + BiLSTM + Basic Attention\n")
+        f.write("4. MultiHead+BiLSTM: BiLSTM + Multi-Head Self-Attention\n")
     
-    # High confidence predictions analysis
-    high_conf_mask = prediction_confidences > 0.8
-    if np.sum(high_conf_mask) > 0:
-        high_conf_accuracy = np.mean(predicted_classes[high_conf_mask] == val_labels[high_conf_mask])
-        print(f"\n🎯 High Confidence Analysis:")
-        print(f"   High Confidence Predictions: {np.sum(high_conf_mask)}/{len(prediction_confidences)} ({np.sum(high_conf_mask)/len(prediction_confidences)*100:.1f}%)")
-        print(f"   High Confidence Accuracy: {high_conf_accuracy:.4f} ({high_conf_accuracy*100:.1f}%)")
+    # Save models
+    print("\n💾 Saving models...")
+    xgb_model.save_model(str(output_folder / 'xgboost_model.json'))
+    torch.save(bilstm_attn.state_dict(), output_folder / 'bilstm_attention.pth')
+    torch.save(cnn_bilstm_attn.state_dict(), output_folder / 'cnn_bilstm_attention.pth')
+    torch.save(multihead_attn.state_dict(), output_folder / 'multihead_attention.pth')
     
-    # Clinical viability assessment
-    clinical_status = "Clinical Grade" if final_accuracy >= 0.75 else "Research Grade" if final_accuracy >= 0.7 else "Development Stage"
-    deployment_ready = final_accuracy >= 0.7
+    print(f"\n✅ All results saved to: {output_folder}")
+    print(f"   - Model comparison: model_comparison.csv")
+    print(f"   - Training plots: training_history.png")
+    print(f"   - Confusion matrices: confusion_matrices.png")
+    print(f"   - Final comparison: final_comparison.png")
+    print(f"   - Detailed report: detailed_report.txt")
     
-    print(f"\n🏥 Clinical Assessment:")
-    print(f"   Classification: {clinical_status}")
-    print(f"   Deployment Ready: {'✅ YES' if deployment_ready else '❌ NOT YET'}")
-    print(f"   Suitable for: {'Clinical screening' if final_accuracy >= 0.75 else 'Wellness monitoring' if final_accuracy >= 0.7 else 'Research only'}")
-    
-    # Save comprehensive evaluation
-    eval_results = {
-        'final_accuracy': final_accuracy,
-        'baseline_accuracy': baseline_accuracy,
-        'improvement_percentage': improvement,
-        'final_loss': final_loss,
-        'classification_report': report,
-        'confusion_matrix': confusion_matrix(val_labels, predicted_classes).tolist(),
-        'high_confidence_accuracy': high_conf_accuracy if np.sum(high_conf_mask) > 0 else 0.0,
-        'high_confidence_ratio': np.sum(high_conf_mask)/len(prediction_confidences),
-        'clinical_status': clinical_status,
-        'deployment_ready': deployment_ready,
-        'label_mapping': label_mapping,
-        'model_architecture': 'Super Enhanced BiLSTM with Attention + Advanced Oversampling',
-        'enhancements_applied': [
-            'ADASYN/BorderlineSMOTE Oversampling',
-            'Advanced Time Series Augmentation',
-            'Attention Mechanism',
-            'Optimized Training Parameters'
-        ],
-        'total_parameters': model.count_params(),
-        'evaluation_timestamp': datetime.now().isoformat()
-    }
-    
-    eval_file = os.path.join(RESULTS_FOLDER, "super_enhanced_evaluation.pkl")
-    with open(eval_file, 'wb') as f:
-        pickle.dump(eval_results, f)
-    print(f"📊 Super enhanced evaluation saved: {eval_file}")
-    
-    return final_accuracy, eval_results
-
-def save_super_enhanced_deployment(model, eval_results, available_aus, label_mapping):
-    """Save super enhanced deployment package"""
-    
-    print("\n💾 Saving Super Enhanced Deployment Package...")
-    
-    # Save main model
-    final_model_path = os.path.join(MODELS_FOLDER, "super_enhanced_bilstm_final.keras")
-    model.save(final_model_path)
-    print(f"💾 Super Enhanced BiLSTM saved: {final_model_path}")
-    
-    # Enhanced TFLite conversion
-    try:
-        print("📱 Creating optimized TensorFlow Lite model...")
-        converter = tf.lite.TFLiteConverter.from_keras_model(model)
-        
-        # Enhanced TFLite settings for BiLSTM
-        converter.target_spec.supported_ops = [
-            tf.lite.OpsSet.TFLITE_BUILTINS,
-            tf.lite.OpsSet.SELECT_TF_OPS
-        ]
-        converter._experimental_lower_tensor_list_ops = False
-        converter.optimizations = [tf.lite.Optimize.DEFAULT]
-        
-        # Additional optimizations
-        converter.representative_dataset = None  # Could add representative data for quantization
-        
-        tflite_model = converter.convert()
-        
-        tflite_path = os.path.join(MODELS_FOLDER, "super_enhanced_mobile.tflite")
-        with open(tflite_path, 'wb') as f:
-            f.write(tflite_model)
-        
-        print(f"📱 Enhanced TFLite model saved: {tflite_path}")
-        print(f"📊 Model size: {len(tflite_model)/1024:.1f} KB")
-        
-    except Exception as e:
-        print(f"⚠️ TFLite conversion warning: {e}")
-        tflite_path = None
-    
-    # Complete deployment package
-    deployment_data = {
-        'model_path': final_model_path,
-        'tflite_path': tflite_path,
-        'scaler_path': os.path.join(MODELS_FOLDER, "au_scaler.pkl"),
-        'label_mapping': label_mapping,
-        'reverse_mapping': {v: k for k, v in label_mapping.items()},
-        'feature_names': available_aus,
-        'model_performance': eval_results,
-        'model_architecture': 'Super Enhanced BiLSTM + Attention + Advanced Oversampling',
-        'enhancement_details': {
-            'oversampling_method': 'ADASYN/BorderlineSMOTE',
-            'augmentation_factor': 6,
-            'attention_mechanism': True,
-            'optimized_callbacks': True
-        },
-        'input_shape': (50, len(available_aus)),
-        'model_parameters': model.count_params(),
-        'deployment_timestamp': datetime.now().isoformat(),
-        'model_version': 'Super_Enhanced_BiLSTM_v3.0'
-    }
-    
-    deployment_file = os.path.join(MODELS_FOLDER, "super_enhanced_deployment_complete.pkl")
-    with open(deployment_file, 'wb') as f:
-        pickle.dump(deployment_data, f)
-    print(f"🎯 Complete deployment package saved: {deployment_file}")
-    
-    return deployment_data
-
-def main():
-    """Super enhanced main training pipeline with advanced oversampling"""
-    
-    print("=" * 100)
-    print("🚀 SUPER ENHANCED BiLSTM ANXIETY DETECTION - ADVANCED OVERSAMPLING")
-    print("🎯 Target: 75%+ Validation Accuracy (vs Previous 66.8%)")
-    print("🧠 Features: ADASYN + Time Series Augmentation + Attention + Optimized Training")
-    print("=" * 100)
-    print(f"📁 MODEL FOLDER: {NEW_MODEL_FOLDER}")
-    print("=" * 100)
-    
-    try:
-        # Step 1: Load data
-        print("\n📊 STEP 1: Loading and preprocessing training data...")
-        normalized_data, labels_dict, available_aus = load_training_data()
-        if normalized_data is None:
-            print("❌ Failed to load training data")
-            return
-        
-        # Step 2: Create super enhanced dataset
-        print("\n🔄 STEP 2: Creating super enhanced dataset with advanced techniques...")
-        train_chunks, train_labels, val_chunks, val_labels, label_mapping = create_super_enhanced_chunks(
-            normalized_data, labels_dict, available_aus)
-        
-        if len(train_chunks) < 100 or len(val_chunks) < 20:
-            print("❌ Insufficient data after enhancement")
-            return
-        
-        print(f"\n✅ Dataset enhancement complete!")
-        print(f"📊 Final training size: {len(train_chunks)} samples")
-        print(f"📊 Enhancement factor: {len(train_chunks) // len(val_chunks)}x original size")
-        
-        # Step 3: Train super enhanced model
-        print("\n🚀 STEP 3: Training Super Enhanced BiLSTM...")
-        model, history_df = train_super_enhanced_bilstm(
-            train_chunks, train_labels, val_chunks, val_labels, epochs=200)
-        
-        # Step 4: Comprehensive evaluation
-        print("\n🔍 STEP 4: Super Enhanced Model Evaluation...")
-        final_accuracy, eval_results = evaluate_super_enhanced_model(
-            model, val_chunks, val_labels, label_mapping)
-        
-        # Step 5: Save deployment package
-        print("\n💾 STEP 5: Creating super enhanced deployment package...")
-        deployment_data = save_super_enhanced_deployment(
-            model, eval_results, available_aus, label_mapping)
-        
-        # Final results
-        print("\n" + "=" * 100)
-        print("✅ SUPER ENHANCED BiLSTM TRAINING COMPLETED!")
-        print("=" * 100)
-        
-        baseline_acc = 0.668
-        best_val_acc = history_df['val_accuracy'].max()
-        improvement = (final_accuracy - baseline_acc) * 100
-        
-        print(f"🏆 Final Validation Accuracy: {final_accuracy:.4f} ({final_accuracy*100:.2f}%)")
-        print(f"📈 Best Validation Accuracy: {best_val_acc:.4f} ({best_val_acc*100:.2f}%)")
-        print(f"🚀 Improvement over Baseline: +{improvement:.2f} percentage points")
-        print(f"🎯 Target Achievement: {'✅ EXCEEDED' if final_accuracy > 0.75 else '✅ ACHIEVED' if final_accuracy >= 0.7 else '📈 PROGRESSING'}")
-        
-        # Performance classification
-        if final_accuracy >= 0.8:
-            print(f"🏆 OUTSTANDING: World-class performance for anxiety detection!")
-        elif final_accuracy >= 0.75:
-            print(f"🎉 EXCELLENT: Clinical-grade performance achieved!")
-        elif final_accuracy >= 0.7:
-            print(f"✅ SUCCESS: Target achieved - suitable for real-world deployment!")
-        else:
-            print(f"📈 IMPROVEMENT: Significant progress made, continue optimization")
-        
-        print(f"\n📁 All files saved in: {NEW_MODEL_FOLDER}")
-        
-        # Deployment summary
-        print(f"\n📋 SUPER ENHANCED DEPLOYMENT PACKAGE:")
-        print(f"   🧠 Main model: super_enhanced_bilstm_final.keras")
-        print(f"   📱 Mobile model: super_enhanced_mobile.tflite")
-        print(f"   📏 Preprocessor: au_scaler.pkl") 
-        print(f"   📦 Complete package: super_enhanced_deployment_complete.pkl")
-        print(f"   📊 Performance analysis: super_enhanced_bilstm_analysis.png")
-        print(f"   📈 Training logs: super_enhanced_bilstm_history.csv")
-        
-        print(f"\n🎉 Your Super Enhanced BiLSTM Anxiety Detection System is ready!")
-        print(f"🚀 Ready for clinical validation and real-world deployment!")
-        
-    except Exception as e:
-        print(f"\n❌ Super enhanced training failed: {e}")
-        import traceback
-        traceback.print_exc()
+    return results, best_model
 
 if __name__ == "__main__":
-    main()
+    results, best_model = main()

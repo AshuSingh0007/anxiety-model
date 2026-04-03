@@ -16,8 +16,11 @@ import tensorflow as tf
 
 BASE_DIR = os.getcwd()
 
-AU_FOLDER = os.path.join(BASE_DIR,"anxiety_facial_data_training")       # folder containing video CSVs
-LABELS_CSV = "training_labels.csv"  # labels CSV
+AU_FOLDER = os.path.join(BASE_DIR, "anxiety_facial_data_training")  # folder containing video CSVs
+
+# ✅ CHANGE THIS LINE - Use a file that exists
+LABELS_CSV = 'summary_with_label.csv'  # or 'summary_3.csv'
+
 MAX_SEQ_LEN = 100
 BATCH_SIZE = 4
 EPOCHS = 50
